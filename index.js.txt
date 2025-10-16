@@ -1,0 +1,1219 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  collection, 
+  query, 
+  onSnapshot, 
+  addDoc, 
+  updateDoc, 
+  deleteDoc, 
+  serverTimestamp,
+  getDocs,
+  setDoc, // <-- Missing import fixed here
+  where
+} from 'firebase/firestore';
+
+// --- Firebase and Configuration Setup ---
+
+// Global variables provided by the environment
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null; 
+
+// --- Utility Functions ---
+
+const formatCurrency = (amount) => {
+    return new Intl.NumberFormat('en-IN', {
+        style: 'decimal', 
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0
+    }).format(amount);
+};
+
+// --- Main App Component ---
+
+const App = () => {
+    // Firebase State
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [dataLoadError, setDataLoadError] = useState('');
+
+    // --- Core App Data States ---
+    const [settings, setSettings] = useState({
+        organizerName: 'Sona Chit Fund Manager',
+        organizerAddress: 'Anthiyur, Erode',
+        organizerPhone: '9865361602',
+        totalPeriods: 52,
+        installmentAmount: 1000,
+        frequency: 'weekly', // 'weekly' or 'monthly'
+        chitConditions: 'சீரான கட்டணங்கள் எதிர்பார்க்கப்படுகின்றன.',
+        bonusPercentage: 10, // 10%
+        adminFeePercentage: 5, // 5%
+        adminSecretKey: 'superadmin123',
+        licenseDuration: 'lifetime', // '1year' or 'lifetime'
+        logoUrl: '',
+        bgColor: '#f0f4f8'
+    });
+    
+    const [members, setMembers] = useState([]);
+    const [payments, setPayments] = useState({}); // {memberId: [{week: 1, amount: 1000, type: 'Cash', date: '2023-01-01'}]}
+    const [fundTransfers, setFundTransfers] = useState([]);
+    const [searchTerm, setSearchTerm] = useState('');
+
+    // --- UI/Modal States ---
+    const [view, setView] = useState('dashboard'); // dashboard, settings, members, payments, fund
+    const [isModalOpen, setIsModalOpen] = useState(false);
+    const [modalContent, setModalContent] = useState({ title: '', message: '' });
+    const [isAddingMember, setIsAddingMember] = useState(false);
+    const [isAddingPayment, setIsAddingPayment] = useState(false);
+    const [selectedMemberId, setSelectedMemberId] = useState(null);
+    const [memberDetailsView, setMemberDetailsView] = useState(null);
+
+    // --- License State ---
+    const [isLicensed, setIsLicensed] = useState(false);
+    const [licenseKey, setLicenseKey] = useState('');
+    const [licenseError, setLicenseError] = useState('');
+    const [adminKeyInput, setAdminKeyInput] = useState('');
+
+
+    // --- Firebase Initialization and Auth ---
+    useEffect(() => {
+        if (!firebaseConfig.apiKey) {
+            setDataLoadError("Firebase Configuration is missing.");
+            setIsAuthReady(true);
+            return;
+        }
+
+        const app = initializeApp(firebaseConfig);
+        const firestore = getFirestore(app);
+        const firebaseAuth = getAuth(app);
+
+        setDb(firestore);
+        setAuth(firebaseAuth);
+
+        // Function to attempt sign-in
+        const signIn = async (authInstance) => {
+             try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(authInstance, initialAuthToken);
+                } else {
+                    await signInAnonymously(authInstance);
+                }
+            } catch (e) {
+                console.error("Sign-in failed:", e);
+                setDataLoadError("Sign-in failed. Check internet connection.");
+            }
+        };
+
+        const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
+            if (user) {
+                setUserId(user.uid);
+            }
+            setIsAuthReady(true);
+        });
+        
+        signIn(firebaseAuth);
+
+        return () => unsubscribe();
+    }, []);
+
+    // --- Firestore Data Listeners ---
+    
+    // Path generator
+    const getPath = (collectionName, documentId) => {
+        if (!userId) return null;
+        let path = `/artifacts/${appId}/users/${userId}/${collectionName}`;
+        if (documentId) path += `/${documentId}`;
+        return path;
+    };
+
+    // License Listener (Always loads first)
+    useEffect(() => {
+        if (!db || !userId) return;
+        const licensePath = getPath('licenses', 'status');
+        if (!licensePath) return;
+
+        const checkLicense = (doc) => {
+            if (!doc.exists()) return false;
+            const data = doc.data();
+            
+            // Check expiry for 1 Year licenses
+            if (data.duration === '1year' && data.unlockedAt) {
+                const unlockedDate = new Date(data.unlockedAt.toDate ? data.unlockedAt.toDate() : data.unlockedAt);
+                const expiryDate = new Date(unlockedDate);
+                expiryDate.setFullYear(unlockedDate.getFullYear() + 1);
+                if (new Date() > expiryDate) {
+                    return false; // License expired
+                }
+            }
+            return data.isLicensed === true && data.deviceId === userId;
+        };
+
+        const unsubscribe = onSnapshot(doc(db, licensePath), (docSnapshot) => {
+            if (docSnapshot.exists() && checkLicense(docSnapshot)) {
+                setIsLicensed(true);
+                setLicenseError('');
+            } else {
+                setIsLicensed(false);
+            }
+        }, (e) => {
+            console.error("License check failed:", e);
+            setIsLicensed(false);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId]);
+
+    // Settings Listener
+    useEffect(() => {
+        if (!db || !isLicensed || !userId) return;
+        const settingsPath = getPath('settings', 'config');
+        if (!settingsPath) return;
+
+        const unsubscribe = onSnapshot(doc(db, settingsPath), (docSnapshot) => {
+            if (docSnapshot.exists()) {
+                setSettings(prev => ({ ...prev, ...docSnapshot.data() }));
+            }
+        }, (e) => {
+            console.error("Settings load failed:", e);
+            setDataLoadError("Settings failed to load. Please check permissions.");
+        });
+
+        return () => unsubscribe();
+    }, [db, isLicensed, userId]);
+
+    // Members Listener
+    useEffect(() => {
+        if (!db || !isLicensed || !userId) return;
+        const membersPath = getPath('members');
+        if (!membersPath) return;
+
+        const q = query(collection(db, membersPath));
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            setMembers(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
+        }, (e) => {
+            console.error("Members load failed:", e);
+        });
+
+        return () => unsubscribe();
+    }, [db, isLicensed, userId]);
+
+    // Fund Transfers Listener
+    useEffect(() => {
+        if (!db || !isLicensed || !userId) return;
+        const transfersPath = getPath('fundTransfers');
+        if (!transfersPath) return;
+
+        const q = query(collection(db, transfersPath));
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const sortedTransfers = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
+                .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+            setFundTransfers(sortedTransfers);
+        }, (e) => {
+            console.error("Transfers load failed:", e);
+        });
+
+        return () => unsubscribe();
+    }, [db, isLicensed, userId]);
+
+    // Payments Listener (Requires slightly more complex processing)
+    useEffect(() => {
+        if (!db || !isLicensed || !userId) return;
+        const paymentsPath = getPath('payments');
+        if (!paymentsPath) return;
+
+        const q = query(collection(db, paymentsPath));
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const paymentsByMember = {};
+            snapshot.docs.forEach(d => {
+                const data = { id: d.id, ...d.data() };
+                const memberId = data.memberId;
+                if (!paymentsByMember[memberId]) {
+                    paymentsByMember[memberId] = [];
+                }
+                paymentsByMember[memberId].push(data);
+            });
+            // Sort payments within each member by week/month ascending
+            Object.keys(paymentsByMember).forEach(memberId => {
+                paymentsByMember[memberId].sort((a, b) => a.period - b.period);
+            });
+            setPayments(paymentsByMember);
+        }, (e) => {
+            console.error("Payments load failed:", e);
+        });
+
+        return () => unsubscribe();
+    }, [db, isLicensed, userId]);
+
+    // --- Licensing Handlers ---
+    
+    const showModal = (title, message) => {
+        setModalContent({ title, message });
+        setIsModalOpen(true);
+    };
+
+    const handleUnlock = async () => {
+        if (!db || !userId) {
+            setLicenseError("Firebase இன்னும் தயார் செய்யப்படவில்லை. (Firebase is not ready yet.)");
+            return;
+        }
+
+        const trimmedKey = licenseKey.trim();
+        if (!trimmedKey) return;
+        
+        // 1. Check for Admin Unlock (Master Key)
+        let isMasterKey = false;
+        if (trimmedKey === settings.adminSecretKey) {
+            isMasterKey = true;
+        }
+
+        let keyDoc = null;
+        let keyDocPath = getPath('licenses', trimmedKey); // Check if the key itself is a document
+
+        if (isMasterKey) {
+             // Admin master key does not need a separate DB entry
+        } else {
+            // 2. Check for Unique Generated Key
+            const q = query(collection(db, getPath('licenses')), where("key", "==", trimmedKey), where("deviceId", "==", userId));
+            const keySnap = await getDocs(q);
+            
+            if (keySnap.empty) {
+                setLicenseError("தவறான சாவி அல்லது இந்தச் சாவி வேறொரு சாதனத்திற்கு வழங்கப்பட்டது. (Invalid key or key is for another device.)");
+                return;
+            }
+            keyDoc = keySnap.docs[0].data();
+        }
+
+        const duration = isMasterKey ? settings.licenseDuration : (keyDoc?.duration || settings.licenseDuration);
+
+        // Proceed to unlock
+        const licenseStatusPath = getPath('licenses', 'status');
+        const licenseStatusRef = doc(db, licenseStatusPath);
+        
+        try {
+            await setDoc(licenseStatusRef, {
+                isLicensed: true,
+                deviceId: userId,
+                duration: duration,
+                unlockedAt: serverTimestamp(),
+            }, { merge: true });
+
+            setIsLicensed(true);
+            setLicenseError('');
+            showModal('உரிமம் வெற்றி', 'ஆப் வெற்றிகரமாகத் திறக்கப்பட்டது! (App successfully unlocked!)');
+        } catch (e) {
+            console.error("Unlock failed:", e);
+            setLicenseError("சாவியைப் பயன்படுத்த முடியவில்லை. மீண்டும் முயற்சிக்கவும். (Could not activate key. Try again.)");
+        }
+    };
+    
+    // --- Fund Management Handlers ---
+
+    const handleAddTransfer = async (type, amount, method, notes) => {
+        if (!db || !userId) return;
+        const transfersPath = getPath('fundTransfers');
+        if (!transfersPath) return;
+
+        try {
+            await addDoc(collection(db, transfersPath), {
+                type,
+                amount: parseFloat(amount),
+                method,
+                notes,
+                createdAt: serverTimestamp(),
+            });
+            showModal('வெற்றி', `நிதிப் பரிமாற்றம் வெற்றிகரமாகச் சேர்க்கப்பட்டது. (${type} added successfully.)`);
+        } catch (e) {
+            console.error("Error adding transfer:", e);
+            showModal('பிழை', 'நிதிப் பரிமாற்றத்தைச் சேர்க்க முடியவில்லை. (Could not add transfer.)');
+        }
+    };
+
+    // --- Member Management Handlers ---
+
+    const handleAddMember = async (memberData) => {
+        if (!db || !userId) return;
+        const membersPath = getPath('members');
+        if (!membersPath) return;
+        
+        const dataToSave = {
+            ...memberData,
+            totalPaid: 0,
+            chitCompleted: false,
+            createdAt: serverTimestamp(),
+        };
+
+        try {
+            await addDoc(collection(db, membersPath), dataToSave);
+            showModal('வெற்றி', `உறுப்பினர் ${memberData.name} வெற்றிகரமாகச் சேர்க்கப்பட்டார்.`);
+            setIsAddingMember(false);
+        } catch (e) {
+            console.error("Error adding member:", e);
+            showModal('பிழை', 'உறுப்பினரைச் சேர்க்க முடியவில்லை.');
+        }
+    };
+    
+    // --- Payment Management Handlers ---
+    
+    const handleAddPayment = async (memberId, amount, period, type) => {
+        if (!db || !userId) return;
+        const paymentsPath = getPath('payments');
+        const membersPath = getPath('members');
+        if (!paymentsPath || !membersPath) return;
+
+        const member = members.find(m => m.id === memberId);
+        if (!member) {
+            showModal('பிழை', 'உறுப்பினர் விவரங்கள் கிடைக்கவில்லை.');
+            return;
+        }
+
+        try {
+            const amountNum = parseFloat(amount);
+            const periodNum = parseInt(period, 10);
+            
+            // 1. Add payment record
+            await addDoc(collection(db, paymentsPath), {
+                memberId,
+                amount: amountNum,
+                period: periodNum,
+                type,
+                date: new Date().toISOString().split('T')[0],
+                createdAt: serverTimestamp(),
+            });
+
+            // 2. Update member's totalPaid
+            const newTotalPaid = (member.totalPaid || 0) + amountNum;
+            await updateDoc(doc(db, membersPath, memberId), {
+                totalPaid: newTotalPaid,
+            });
+
+            // 3. Generate receipt message (handled by the view component)
+            showModal('வெற்றி', 'கட்டணம் வெற்றிகரமாகப் பதிவு செய்யப்பட்டது.');
+            
+            // Close form and open details to show share option
+            setSelectedMemberId(memberId);
+            setIsAddingPayment(false);
+            setMemberDetailsView('payment-history');
+
+        } catch (e) {
+            console.error("Error adding payment:", e);
+            showModal('பிழை', 'கட்டணத்தைச் சேர்க்க முடியவில்லை. அனுமதி மறுக்கப்பட்டது.');
+        }
+    };
+
+    const handleDeletePayment = async (memberId, paymentId, amount) => {
+         if (!db || !userId) return;
+        const paymentsPath = getPath('payments');
+        const membersPath = getPath('members');
+        if (!paymentsPath || !membersPath) return;
+
+        const member = members.find(m => m.id === memberId);
+        if (!member) {
+            showModal('பிழை', 'உறுப்பினர் விவரங்கள் கிடைக்கவில்லை.');
+            return;
+        }
+        
+        try {
+             // 1. Delete payment record
+            await deleteDoc(doc(db, paymentsPath, paymentId));
+
+            // 2. Update member's totalPaid
+            const newTotalPaid = (member.totalPaid || 0) - amount;
+            await updateDoc(doc(db, membersPath, memberId), {
+                totalPaid: newTotalPaid,
+            });
+            showModal('வெற்றி', 'கட்டணப் பதிவு வெற்றிகரமாக நீக்கப்பட்டது.');
+            setIsModalOpen(false); // Close confirmation modal
+
+        } catch (e) {
+             console.error("Error deleting payment:", e);
+            showModal('பிழை', 'கட்டணப் பதிவை நீக்க முடியவில்லை. அனுமதி மறுக்கப்பட்டது.');
+        }
+    }
+
+
+    // --- Memoized Values and Calculations ---
+    
+    const { totalCollected, netCashFlow } = useMemo(() => {
+        let total = members.reduce((sum, member) => sum + (member.totalPaid || 0), 0);
+        let transfers = fundTransfers.reduce((net, transfer) => {
+            if (transfer.type === 'Transfer Out') {
+                return net - transfer.amount;
+            } else {
+                return net + transfer.amount;
+            }
+        }, 0);
+        
+        return { totalCollected: total, netCashFlow: total - transfers };
+    }, [members, fundTransfers]);
+    
+    // --- UI/Helper Components ---
+
+    const CustomModal = () => (
+        <div className="fixed inset-0 bg-black bg-opacity-60 flex items-center justify-center p-4 z-50">
+            <div className="bg-white rounded-xl p-6 w-full max-w-sm shadow-2xl">
+                <h3 className="text-xl font-bold text-indigo-700 mb-3">{modalContent.title}</h3>
+                <div className="text-gray-700 text-sm">
+                    {typeof modalContent.message === 'string' ? <p>{modalContent.message}</p> : modalContent.message}
+                </div>
+                {typeof modalContent.message === 'string' && (
+                    <button
+                        onClick={() => setIsModalOpen(false)}
+                        className="mt-4 w-full py-2 px-4 rounded-lg text-white bg-indigo-600 hover:bg-indigo-700 transition duration-150"
+                    >
+                        மூடு (Close)
+                    </button>
+                )}
+            </div>
+        </div>
+    );
+    
+    // --- Member List View (Filtered) ---
+    const MemberListView = () => {
+        const filteredMembers = members.filter(member =>
+            member.name.toLowerCase().includes(searchTerm.toLowerCase()) || member.whatsappNumber.includes(searchTerm)
+        );
+
+        return (
+            <div className="p-4 sm:p-6 bg-white rounded-xl shadow-lg h-full overflow-y-auto">
+                <div className="flex justify-between items-center mb-4">
+                    <h2 className="text-2xl font-bold text-indigo-800">உறுப்பினர்கள் (Members)</h2>
+                    <button
+                        onClick={() => { setIsAddingMember(true); setView('settings'); }} // Use settings view temporarily for form
+                        className="p-2 bg-green-500 text-white rounded-full hover:bg-green-600 shadow-md transition"
+                        title="புதிய உறுப்பினர் சேர்"
+                    >
+                        <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z" />
+                        </svg>
+                    </button>
+                </div>
+                
+                <input
+                    type="text"
+                    placeholder="உறுப்பினர் பெயர் அல்லது வாட்ஸ்அப் எண் மூலம் தேடுக..."
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    className="w-full p-2 mb-4 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                />
+
+                <div className="space-y-4">
+                    {filteredMembers.map(member => {
+                        const paidPeriods = (payments[member.id]?.length || 0);
+                        const progress = (paidPeriods / settings.totalPeriods) * 100;
+                        const isCompleted = paidPeriods >= settings.totalPeriods;
+                        
+                        return (
+                            <div key={member.id} className="p-4 border border-gray-200 rounded-xl shadow-sm bg-gray-50 hover:bg-indigo-50 transition">
+                                <div className="flex items-center justify-between">
+                                    <h3 className="font-bold text-lg text-indigo-800">{member.name}</h3>
+                                    <div className="text-sm font-medium text-gray-600">
+                                        ₹{formatCurrency(member.totalPaid)}
+                                    </div>
+                                </div>
+                                <div className="text-sm text-gray-500 mt-1">
+                                    <p>செலுத்திய தவணைகள்: **{paidPeriods}** / {settings.totalPeriods} {settings.frequency === 'monthly' ? 'மாதங்கள்' : 'வாரங்கள்'}</p>
+                                    <p>மொத்த தவணைத் தொகை: ₹{formatCurrency(member.totalPaid)}</p>
+                                </div>
+                                <div className="mt-2">
+                                    <div className="w-full bg-gray-200 rounded-full h-2.5">
+                                        <div className={`h-2.5 rounded-full ${isCompleted ? 'bg-green-500' : 'bg-indigo-500'}`} style={{ width: `${Math.min(progress, 100)}%` }}></div>
+                                    </div>
+                                    <p className="text-xs text-right mt-1 text-gray-500">{Math.min(progress, 100).toFixed(0)}% முடிந்தது</p>
+                                </div>
+                                <div className="flex justify-end space-x-2 mt-3">
+                                    {isCompleted && (
+                                        <button 
+                                            onClick={() => setMemberDetailsView('final-settlement')} 
+                                            className="text-xs px-3 py-1 bg-green-100 text-green-700 rounded-full hover:bg-green-200 transition"
+                                        >
+                                            இறுதித் தீர்வு
+                                        </button>
+                                    )}
+                                    <button 
+                                        onClick={() => { setSelectedMemberId(member.id); setMemberDetailsView('payment-history'); setView('payments'); }} 
+                                        className="text-xs px-3 py-1 bg-indigo-100 text-indigo-700 rounded-full hover:bg-indigo-200 transition"
+                                    >
+                                        கட்டணத்தைப் பதிவுசெய்
+                                    </button>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            </div>
+        );
+    };
+
+    // --- Bulk WhatsApp View ---
+    const BulkWhatsAppView = () => {
+        const [bulkMessage, setBulkMessage] = useState('');
+        const [isReminderTemplate, setIsReminderTemplate] = useState(false);
+        
+        // Generate a reminder message template
+        useEffect(() => {
+            if (isReminderTemplate) {
+                 setBulkMessage(`அன்புள்ள உறுப்பினரே, \n\n${settings.organizerName}-இன் இந்த ${settings.frequency === 'monthly' ? 'மாதத்திற்கான' : 'வாரத்திற்கான'} தவணைத் தொகையான ₹${formatCurrency(settings.installmentAmount)} செலுத்த வேண்டியுள்ளது.\n\nதயவுசெய்து விரைவில் உங்கள் தவணையைச் செலுத்தவும்.\nநன்றி,\n${settings.organizerName}`);
+            } else {
+                 setBulkMessage('');
+            }
+        }, [isReminderTemplate, settings]);
+
+
+        return (
+            <div className="p-6 bg-white rounded-xl shadow-lg">
+                <h2 className="text-2xl font-bold text-indigo-800 mb-4">மொத்த WhatsApp செய்தி அனுப்புதல்</h2>
+                <div className="flex items-center mb-4 space-x-2">
+                    <input
+                        type="checkbox"
+                        id="reminderTemplate"
+                        checked={isReminderTemplate}
+                        onChange={(e) => setIsReminderTemplate(e.target.checked)}
+                        className="h-4 w-4 text-indigo-600 border-gray-300 rounded"
+                    />
+                    <label htmlFor="reminderTemplate" className="text-sm font-medium text-gray-700">நினைவூட்டல் செய்தியைப் பயன்படுத்து</label>
+                </div>
+                
+                <textarea
+                    value={bulkMessage}
+                    onChange={(e) => setBulkMessage(e.target.value)}
+                    rows="5"
+                    placeholder="உங்கள் செய்தியை இங்கு உள்ளிடவும்..."
+                    className="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 mb-4"
+                />
+                
+                <p className="text-sm text-gray-600 mb-4">
+                    கீழே உள்ள இணைப்புகள் ஒவ்வொன்றையும் கிளிக் செய்து, உறுப்பினரின் WhatsApp உரையாடலைத் திறந்து, செய்தியை அனுப்பலாம்.
+                </p>
+
+                <div className="space-y-3 max-h-96 overflow-y-auto border p-3 rounded-lg bg-gray-50">
+                    {members.length === 0 ? (
+                        <p className="text-center text-gray-500">உறுப்பினர்கள் யாரும் இல்லை.</p>
+                    ) : (
+                        members.map(member => (
+                            <div key={member.id} className="flex justify-between items-center bg-white p-3 rounded-md shadow-sm">
+                                <span className="text-sm font-medium">{member.name}</span>
+                                <a
+                                    href={`https://wa.me/91${member.whatsappNumber}?text=${encodeURIComponent(bulkMessage)}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={`px-3 py-1 text-xs font-semibold rounded-full ${!bulkMessage.trim() ? 'bg-gray-400 cursor-not-allowed' : 'bg-green-500 text-white hover:bg-green-600'}`}
+                                    onClick={(e) => { if (!bulkMessage.trim()) e.preventDefault(); }}
+                                >
+                                    WhatsApp அனுப்பு
+                                </a>
+                            </div>
+                        ))
+                    )}
+                </div>
+            </div>
+        );
+    };
+
+    // --- Fund Management View ---
+
+    const FundManagementView = () => {
+        const [transferData, setTransferData] = useState({ type: 'Transfer Out', amount: '', method: 'Cash', notes: '' });
+
+        const handleTransferSubmit = (e) => {
+            e.preventDefault();
+            const amountNum = parseFloat(transferData.amount);
+            if (isNaN(amountNum) || amountNum <= 0) {
+                showModal('பிழை', 'சரியான தொகையை உள்ளிடவும்.');
+                return;
+            }
+            handleAddTransfer(transferData.type, amountNum, transferData.method, transferData.notes);
+            setTransferData({ type: 'Transfer Out', amount: '', method: 'Cash', notes: '' });
+        };
+
+        return (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 h-full">
+                <div className="lg:col-span-1 p-6 bg-white rounded-xl shadow-lg h-min">
+                    <h2 className="text-xl font-bold text-indigo-800 mb-4">புதிய நிதிப் பரிமாற்றத்தைச் சேர்</h2>
+                    <form onSubmit={handleTransferSubmit} className="space-y-4">
+                        <select
+                            value={transferData.type}
+                            onChange={(e) => setTransferData({ ...transferData, type: e.target.value })}
+                            className="w-full p-2 border border-gray-300 rounded-lg bg-white"
+                        >
+                            <option value="Transfer Out">நிதி வெளியே (Transfer Out)</option>
+                            <option value="Transfer In">நிதி உள்ளே (Transfer In)</option>
+                        </select>
+                        <input
+                            type="number"
+                            placeholder="தொகை (Amount)"
+                            value={transferData.amount}
+                            onChange={(e) => setTransferData({ ...transferData, amount: e.target.value })}
+                            className="w-full p-2 border border-gray-300 rounded-lg"
+                            required
+                        />
+                        <select
+                            value={transferData.method}
+                            onChange={(e) => setTransferData({ ...transferData, method: e.target.value })}
+                            className="w-full p-2 border border-gray-300 rounded-lg bg-white"
+                        >
+                            <option value="Cash">ரொக்கம் (Cash)</option>
+                            <option value="UPI/Bank">UPI/வங்கி (UPI/Bank)</option>
+                        </select>
+                        <textarea
+                            placeholder="குறிப்புகள் (Notes)"
+                            value={transferData.notes}
+                            onChange={(e) => setTransferData({ ...transferData, notes: e.target.value })}
+                            className="w-full p-2 border border-gray-300 rounded-lg"
+                        />
+                        <button type="submit" className="w-full py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">
+                            சேமி
+                        </button>
+                    </form>
+                </div>
+                
+                <div className="lg:col-span-2 p-6 bg-white rounded-xl shadow-lg">
+                    <h2 className="text-xl font-bold text-indigo-800 mb-4">நிதி பரிமாற்ற வரலாறு</h2>
+                    <div className="space-y-3 max-h-96 overflow-y-auto">
+                        {fundTransfers.map(t => (
+                            <div key={t.id} className={`p-3 rounded-lg shadow-sm ${t.type === 'Transfer Out' ? 'bg-red-50 border-l-4 border-red-400' : 'bg-green-50 border-l-4 border-green-400'}`}>
+                                <div className="flex justify-between items-center text-sm font-semibold">
+                                    <span className={t.type === 'Transfer Out' ? 'text-red-700' : 'text-green-700'}>
+                                        {t.type === 'Transfer Out' ? 'வெளியேற்றம்' : 'வரவு'}
+                                    </span>
+                                    <span className="text-gray-800">₹{formatCurrency(t.amount)} ({t.method})</span>
+                                </div>
+                                <p className="text-xs text-gray-500 mt-1">{t.notes}</p>
+                                <p className="text-xs text-gray-400 text-right mt-1">{t.createdAt?.toDate?.()?.toLocaleDateString()}</p>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+
+    // --- License Management View ---
+
+    const LicenseManagementView = () => {
+        const [keyInput, setKeyInput] = useState('');
+        const [generatedKey, setGeneratedKey] = useState('');
+        const [licenseDuration, setLicenseDuration] = useState('1year');
+        const [adminUnlockInput, setAdminUnlockInput] = useState('');
+        const [isManagementUnlocked, setIsManagementUnlocked] = useState(false);
+        const [keyLog, setKeyLog] = useState([]); // To display generated keys
+
+        // Listener for generated keys (optional: would require a new collection)
+        // For simplicity, we'll focus on the generation logic
+
+        const handleAdminUnlock = () => {
+            if (adminUnlockInput === settings.adminSecretKey) {
+                setIsManagementUnlocked(true);
+                setLicenseError('');
+            } else {
+                setLicenseError('தவறான நிர்வாகி சாவி.');
+            }
+        };
+
+        const generateAndSaveKey = async () => {
+            if (!db || !userId) return;
+            const customerId = keyInput.trim();
+            if (!customerId) {
+                setLicenseError('வாடிக்கையாளர் ID தேவை.');
+                return;
+            }
+
+            // Generate a simple unique key (using UUID for better uniqueness)
+            const newKey = crypto.randomUUID().split('-').join('').substring(0, 12);
+
+            const licensesPath = getPath('licenses');
+            if (!licensesPath) return;
+
+            try {
+                // Save the key linked to the customer's device ID and duration
+                await setDoc(doc(db, licensesPath, newKey), {
+                    key: newKey,
+                    deviceId: customerId, // Customer's unique device ID
+                    duration: licenseDuration,
+                    createdAt: serverTimestamp(),
+                });
+
+                setGeneratedKey(newKey);
+                setLicenseError('');
+                setKeyInput('');
+                setKeyLog(prev => [{ key: newKey, deviceId: customerId, duration: licenseDuration, date: new Date().toLocaleDateString() }, ...prev]);
+
+            } catch (e) {
+                console.error("Key generation failed:", e);
+                setLicenseError('சாவியை உருவாக்க முடியவில்லை.');
+            }
+        };
+
+        if (!isManagementUnlocked) {
+            return (
+                <div className="p-6 bg-red-50 rounded-xl shadow-lg border border-red-400">
+                    <h2 className="text-xl font-bold text-red-700 mb-4">உரிம நிர்வாகத்தை திறக்க</h2>
+                    <p className="text-sm text-gray-700 mb-3">நிர்வாக ரகசிய சாவியை உள்ளிடவும்.</p>
+                    <input
+                        type="password"
+                        placeholder="நிர்வாக ரகசிய சாவி (Admin Secret Key)"
+                        value={adminUnlockInput}
+                        onChange={(e) => setAdminUnlockInput(e.target.value)}
+                        className="w-full p-2 border border-gray-300 rounded-lg mb-3"
+                    />
+                    <button onClick={handleAdminUnlock} className="w-full py-2 bg-red-600 text-white rounded-lg hover:bg-red-700">
+                        திறக்கவும்
+                    </button>
+                    {licenseError && <p className="text-red-500 text-sm mt-2">{licenseError}</p>}
+                </div>
+            );
+        }
+
+        return (
+            <div className="p-6 bg-white rounded-xl shadow-lg space-y-6">
+                <h2 className="text-2xl font-bold text-indigo-800">உரிம நிர்வாகம் (Key Generation)</h2>
+                
+                <div className="border p-4 rounded-lg bg-indigo-50">
+                    <h3 className="text-lg font-semibold text-indigo-700 mb-2">புதிய சாவியை உருவாக்கு</h3>
+                    <p className="text-sm text-gray-700 mb-3">வாடிக்கையாளர் கொடுத்த சாதன ID-ஐ உள்ளிட்டு சாவியை உருவாக்கவும்.</p>
+                    
+                    <input
+                        type="text"
+                        placeholder="வாடிக்கையாளர் சாதன ID (அவர்களின் பூட்டுத் திரையில் உள்ளது)"
+                        value={keyInput}
+                        onChange={(e) => setKeyInput(e.target.value)}
+                        className="w-full p-2 border border-gray-300 rounded-lg mb-3"
+                    />
+                    
+                    <select
+                        value={licenseDuration}
+                        onChange={(e) => setLicenseDuration(e.target.value)}
+                        className="w-full p-2 border border-gray-300 rounded-lg bg-white mb-3"
+                    >
+                        <option value="1year">1 வருடம் (1 Year)</option>
+                        <option value="lifetime">வாழ்நாள் (Lifetime)</option>
+                    </select>
+                    
+                    <button onClick={generateAndSaveKey} className="w-full py-2 bg-green-600 text-white rounded-lg hover:bg-green-700">
+                        சாவியை உருவாக்கிச் சேமி
+                    </button>
+                    
+                    {generatedKey && (
+                        <div className="mt-4 p-3 bg-yellow-100 border border-yellow-400 rounded-lg">
+                            <p className="font-medium text-yellow-800 text-sm">உருவாக்கப்பட்ட சாவி:</p>
+                            <p className="font-mono break-all text-base mt-1">{generatedKey}</p>
+                            <p className="text-xs mt-1 text-gray-700">இந்தச் சாவியை வாடிக்கையாளருக்கு அனுப்பி, அதை பூட்டுத் திரையில் உள்ளிடச் சொல்லவும்.</p>
+                        </div>
+                    )}
+                </div>
+
+                <div className="border p-4 rounded-lg">
+                     <h3 className="text-lg font-semibold text-gray-700 mb-3">உரிமங்கள் (Log)</h3>
+                     <div className="space-y-2 max-h-40 overflow-y-auto">
+                         {keyLog.map((log, index) => (
+                             <div key={index} className="p-2 bg-gray-100 rounded text-xs">
+                                 <p><span className="font-bold">Key:</span> {log.key}</p>
+                                 <p><span className="font-bold">ID:</span> {log.deviceId.substring(0, 10)}... | <span className="font-bold">Duration:</span> {log.duration}</p>
+                             </div>
+                         ))}
+                     </div>
+                </div>
+            </div>
+        );
+    };
+    
+    // --- Render Logic ---
+
+    if (!isAuthReady) {
+        return <div className="flex justify-center items-center min-h-screen text-indigo-600">தரவு ஏற்றுதல்... (Loading Data...)</div>;
+    }
+
+    if (!isLicensed) {
+        return (
+            <div className="min-h-screen flex items-center justify-center bg-gray-50 p-4">
+                <div className="w-full max-w-md bg-white p-8 rounded-xl shadow-2xl border-t-4 border-red-600">
+                    <h2 className="text-3xl font-extrabold text-red-800 text-center mb-6">
+                        உரிமம் தேவை (License Required)
+                    </h2>
+                    <p className="text-sm text-gray-600 mb-4 text-center">இந்தச் செயலி உங்கள் சாதனத்திற்குத் தனிப்பயனாக்கப்பட்டுள்ளது. உரிமம் பெறச் சாவியை உள்ளிடவும் அல்லது நிர்வாகியைத் தொடர்பு கொள்ளவும்.</p>
+
+                    <p className="text-sm text-gray-800 mb-2 font-mono break-all bg-gray-100 p-2 rounded">
+                        உங்கள் சாதன ID: <span className="font-bold text-indigo-700">{userId}</span>
+                    </p>
+
+                    <form onSubmit={(e) => { e.preventDefault(); handleUnlock(); }} className="space-y-4">
+                        <div>
+                            <label htmlFor="licenseKey" className="block text-sm font-medium text-gray-700">உரிமச் சாவி (License Key)</label>
+                            <input
+                                type="text"
+                                id="licenseKey"
+                                value={licenseKey}
+                                onChange={(e) => setLicenseKey(e.target.value)}
+                                className="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-red-500 focus:ring-red-500 p-3 border"
+                                placeholder="நிர்வாகி கொடுத்த சாவியை உள்ளிடவும்"
+                                required
+                            />
+                        </div>
+                        
+                        {licenseError && <p className="text-sm text-red-600 mt-2 text-center font-medium">{licenseError}</p>}
+                        
+                        <button
+                            type="submit"
+                            className="w-full py-3 px-4 border border-transparent rounded-lg shadow-md text-sm font-medium text-white bg-red-600 hover:bg-red-700 transition duration-150"
+                        >
+                            பூட்டைத் திறக்கவும் (Unlock)
+                        </button>
+                    </form>
+                </div>
+            </div>
+        );
+    }
+    
+    // Main App UI (After successful license unlock)
+    return (
+        <div style={{ backgroundColor: settings.bgColor }} className="min-h-screen p-4 sm:p-8 font-sans">
+            {isModalOpen && <CustomModal />}
+            
+            <header className="mb-6 flex flex-wrap justify-between items-center border-b pb-3 border-indigo-200">
+                <div className="flex items-center">
+                    {settings.logoUrl && <img src={settings.logoUrl} alt="Logo" className="w-8 h-8 mr-3 rounded-full shadow" />}
+                    <h1 className="text-3xl font-extrabold text-indigo-900">{settings.organizerName}</h1>
+                </div>
+                <nav className="flex space-x-2 mt-3 sm:mt-0">
+                    <button onClick={() => setView('dashboard')} className={`px-3 py-1 text-sm rounded-full font-medium transition ${view === 'dashboard' ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-gray-700 hover:bg-indigo-50'}`}>முகப்பு</button>
+                    <button onClick={() => setView('members')} className={`px-3 py-1 text-sm rounded-full font-medium transition ${view === 'members' ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-gray-700 hover:bg-indigo-50'}`}>உறுப்பினர்கள்</button>
+                    <button onClick={() => setView('fund')} className={`px-3 py-1 text-sm rounded-full font-medium transition ${view === 'fund' ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-gray-700 hover:bg-indigo-50'}`}>நிதி நிர்வாகம்</button>
+                    <button onClick={() => setView('settings')} className={`px-3 py-1 text-sm rounded-full font-medium transition ${view === 'settings' ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-gray-700 hover:bg-indigo-50'}`}>அமைப்புகள்</button>
+                </nav>
+            </header>
+
+            {dataLoadError && (
+                 <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4" role="alert">
+                    <strong className="font-bold">பிழை (Error):</strong>
+                    <span className="block sm:inline ml-2">{dataLoadError}</span>
+                </div>
+            )}
+            
+            {/* --- Dashboard View --- */}
+            {view === 'dashboard' && (
+                <div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+                        <div className="bg-white p-6 rounded-xl shadow-lg border border-indigo-200/50">
+                            <p className="text-sm font-medium text-gray-500">மொத்த வசூல் (Total Collected)</p>
+                            <p className="text-3xl font-extrabold text-indigo-700 mt-1">₹{formatCurrency(totalCollected)}</p>
+                        </div>
+                        <div className="bg-white p-6 rounded-xl shadow-lg border border-indigo-200/50">
+                            <p className="text-sm font-medium text-gray-500">நிகரப் பணப் புழக்கம் (Net Cash Flow)</p>
+                            <p className={`text-3xl font-extrabold mt-1 ${netCashFlow >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                                ₹{formatCurrency(netCashFlow)}
+                            </p>
+                        </div>
+                        <div className="bg-white p-6 rounded-xl shadow-lg border border-indigo-200/50">
+                            <p className="text-sm font-medium text-gray-500">உறுப்பினர்கள்</p>
+                            <p className="text-3xl font-extrabold text-indigo-700 mt-1">{members.length}</p>
+                        </div>
+                    </div>
+                    <BulkWhatsAppView />
+                </div>
+            )}
+            
+            {/* --- Members View --- */}
+            {view === 'members' && <MemberListView />}
+
+            {/* --- Fund Management View --- */}
+            {view === 'fund' && (view === 'fund' && <FundManagementView />)}
+
+            {/* --- Payments / Member Details View --- */}
+            {view === 'payments' && <div className="p-4 bg-white rounded-xl shadow-lg">Payment view will be here</div>}
+
+            {/* --- Settings / Add Member / License Management View --- */}
+            {view === 'settings' && (
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <div className="lg:col-span-1 space-y-6">
+                        {/* 1. Add Member Form (temporarily placed here for logic) */}
+                        {isAddingMember && (
+                            <AddMemberForm 
+                                settings={settings}
+                                onAddMember={handleAddMember}
+                                onClose={() => setIsAddingMember(false)}
+                            />
+                        )}
+                        {/* 2. License Management */}
+                        <LicenseManagementView />
+                    </div>
+                    
+                    <div className="lg:col-span-2 p-6 bg-white rounded-xl shadow-lg border border-indigo-200/50 h-min">
+                        <h2 className="text-2xl font-bold text-indigo-800 mb-4 border-b pb-2">நிர்வாக மற்றும் சீட்டு அமைப்புகள்</h2>
+                        <SettingsForm settings={settings} setSettings={setSettings} db={db} userId={userId} appId={appId} showModal={showModal} getPath={getPath} />
+                    </div>
+                </div>
+            )}
+            
+            <footer className="mt-10 text-center text-sm text-gray-500 pt-4 border-t">
+                <p>App created by: M.Viswanathan, Sona Graphics, 5/1, 5/2, Sivasakthi Nagar Cross 2, Anthiyur - 638501, Erode (DT).</p>
+                <p>Cell: 9865361602</p>
+            </footer>
+        </div>
+    );
+};
+
+// --- Sub Component: Settings Form ---
+
+const SettingsForm = ({ settings, setSettings, db, userId, appId, showModal, getPath }) => {
+    const [currentSettings, setCurrentSettings] = useState(settings);
+
+    useEffect(() => {
+        setCurrentSettings(settings);
+    }, [settings]);
+
+    const handleSave = async (e) => {
+        e.preventDefault();
+        if (!db || !userId) return;
+        const settingsPath = getPath('settings', 'config');
+        if (!settingsPath) return;
+
+        try {
+            const dataToSave = {
+                ...currentSettings,
+                totalPeriods: parseInt(currentSettings.totalPeriods, 10) || 52,
+                installmentAmount: parseFloat(currentSettings.installmentAmount) || 1000,
+                bonusPercentage: parseFloat(currentSettings.bonusPercentage) || 10,
+                adminFeePercentage: parseFloat(currentSettings.adminFeePercentage) || 5,
+            };
+
+            await setDoc(doc(db, settingsPath), dataToSave, { merge: true });
+            setSettings(dataToSave);
+            showModal('வெற்றி', 'அமைப்புகள் வெற்றிகரமாகச் சேமிக்கப்பட்டன.');
+        } catch (e) {
+            console.error("Error saving settings:", e);
+            showModal('பிழை', 'அமைப்புகளைச் சேமிக்க முடியவில்லை.');
+        }
+    };
+    
+    // A simple form field renderer
+    const InputField = ({ label, name, type = 'text', value, onChange, placeholder, required = true, isTextArea = false }) => (
+        <div>
+            <label htmlFor={name} className="block text-sm font-medium text-gray-700">{label}</label>
+            {isTextArea ? (
+                <textarea
+                    id={name}
+                    name={name}
+                    rows="3"
+                    value={value}
+                    onChange={onChange}
+                    placeholder={placeholder}
+                    className="mt-1 w-full p-2 border border-gray-300 rounded-lg"
+                    required={required}
+                />
+            ) : (
+                <input
+                    type={type}
+                    id={name}
+                    name={name}
+                    value={value}
+                    onChange={onChange}
+                    placeholder={placeholder}
+                    className="mt-1 w-full p-2 border border-gray-300 rounded-lg"
+                    required={required}
+                />
+            )}
+        </div>
+    );
+
+    return (
+        <form onSubmit={handleSave} className="space-y-4">
+            <h3 className="text-xl font-semibold text-indigo-700 border-b pb-2">நடத்துனர் விவரங்கள் (Organizer Details)</h3>
+            <InputField 
+                label="பெயர் (Name)" 
+                name="organizerName"
+                value={currentSettings.organizerName}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, organizerName: e.target.value })}
+                placeholder="உதாரணம்: Sona Chit Fund"
+            />
+            <InputField 
+                label="முகவரி (Address)" 
+                name="organizerAddress"
+                isTextArea
+                value={currentSettings.organizerAddress}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, organizerAddress: e.target.value })}
+            />
+            <InputField 
+                label="போன் நம்பர் (Phone)" 
+                name="organizerPhone"
+                type="tel"
+                value={currentSettings.organizerPhone}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, organizerPhone: e.target.value })}
+            />
+
+            <h3 className="text-xl font-semibold text-indigo-700 border-b pb-2 pt-4">சீட்டு விவரங்கள் (Chit Details)</h3>
+            <div className="grid grid-cols-2 gap-4">
+                <InputField 
+                    label="மொத்த தவணைகள் (Total Periods)" 
+                    name="totalPeriods"
+                    type="number"
+                    value={currentSettings.totalPeriods}
+                    onChange={(e) => setCurrentSettings({ ...currentSettings, totalPeriods: e.target.value })}
+                    placeholder="52 (வாரங்கள்/மாதங்கள்)"
+                />
+                 <InputField 
+                    label="வார/மாத தவணைத் தொகை" 
+                    name="installmentAmount"
+                    type="number"
+                    value={currentSettings.installmentAmount}
+                    onChange={(e) => setCurrentSettings({ ...currentSettings, installmentAmount: e.target.value })}
+                    placeholder="1000"
+                />
+            </div>
+            
+            <div className="grid grid-cols-2 gap-4">
+                <div>
+                    <label htmlFor="frequency" className="block text-sm font-medium text-gray-700">தவணை முறை (Frequency)</label>
+                    <select
+                        id="frequency"
+                        name="frequency"
+                        value={currentSettings.frequency}
+                        onChange={(e) => setCurrentSettings({ ...currentSettings, frequency: e.target.value })}
+                        className="mt-1 w-full p-2 border border-gray-300 rounded-lg bg-white"
+                    >
+                        <option value="weekly">வாராந்திரம் (Weekly)</option>
+                        <option value="monthly">மாதாந்திரம் (Monthly)</option>
+                    </select>
+                </div>
+                <InputField 
+                    label="போனஸ் விகிதம் (%)" 
+                    name="bonusPercentage"
+                    type="number"
+                    value={currentSettings.bonusPercentage}
+                    onChange={(e) => setCurrentSettings({ ...currentSettings, bonusPercentage: e.target.value })}
+                    placeholder="10"
+                />
+            </div>
+
+            <InputField 
+                label="சீட்டு நிபந்தனைகள்" 
+                name="chitConditions"
+                isTextArea
+                value={currentSettings.chitConditions}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, chitConditions: e.target.value })}
+                placeholder="நிபந்தனைகளை இங்கு உள்ளிடவும்..."
+            />
+            
+            <h3 className="text-xl font-semibold text-indigo-700 border-b pb-2 pt-4">பாதுகாப்பு & UI அமைப்புகள்</h3>
+            <InputField 
+                label="நிர்வாக ரகசிய சாவி (Master Key)" 
+                name="adminSecretKey"
+                type="password"
+                value={currentSettings.adminSecretKey}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, adminSecretKey: e.target.value })}
+                placeholder="superadmin123"
+            />
+            <InputField 
+                label="லோகோ URL (Logo URL)" 
+                name="logoUrl"
+                value={currentSettings.logoUrl}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, logoUrl: e.target.value })}
+                placeholder="https://example.com/logo.png"
+            />
+            <InputField 
+                label="பின்னணி நிறம் (Background Color)" 
+                name="bgColor"
+                value={currentSettings.bgColor}
+                onChange={(e) => setCurrentSettings({ ...currentSettings, bgColor: e.target.value })}
+                placeholder="#f0f4f8"
+            />
+            
+            <button type="submit" className="w-full py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 mt-4">
+                அமைப்புகளைச் சேமி
+            </button>
+        </form>
+    );
+};
+
+// --- Sub Component: Add Member Form (Standalone for clarity) ---
+
+const AddMemberForm = ({ settings, onAddMember, onClose }) => {
+    const [memberData, setMemberData] = useState({ 
+        name: '', 
+        address: '', 
+        whatsappNumber: '', 
+        photo: '', // Base64
+        gpsLocation: { lat: null, lng: null } 
+    });
+    const [isGettingLocation, setIsGettingLocation] = useState(false);
+
+    const handleLocation = () => {
+        if (!navigator.geolocation) {
+            alert('உங்கள் பிரவுசரில் GPS வசதி இல்லை.');
+            return;
+        }
+        setIsGettingLocation(true);
+        navigator.geolocation.getCurrentPosition((position) => {
+            setMemberData(prev => ({ 
+                ...prev, 
+                gpsLocation: { lat: position.coords.latitude, lng: position.coords.longitude } 
+            }));
+            setIsGettingLocation(false);
+        }, (error) => {
+            console.error("GPS Error:", error);
+            alert('GPS இருப்பிடத்தைப் பெற முடியவில்லை.');
+            setIsGettingLocation(false);
+        });
+    };
+
+    const handlePhotoCapture = (e) => {
+        const file = e.target.files[0];
+        if (file) {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+                setMemberData(prev => ({ ...prev, photo: reader.result }));
+            };
+            reader.readAsDataURL(file);
+        }
+    };
+
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        if (!memberData.name || !memberData.whatsappNumber) {
+            alert('பெயரும் வாட்ஸ்அப் எண்ணும் அவசியம்.');
+            return;
+        }
+        onAddMember(memberData);
+        onClose();
+    };
+
+    return (
+        <div className="p-6 bg-white rounded-xl shadow-lg border border-green-400/50">
+            <h2 className="text-xl font-bold text-green-700 mb-4 border-b pb-2">புதிய உறுப்பினர் சேர்க்கை</h2>
+            <form onSubmit={handleSubmit} className="space-y-4">
+                <input type="text" placeholder="பெயர் (Name)" value={memberData.name} onChange={(e) => setMemberData({ ...memberData, name: e.target.value })} className="w-full p-2 border rounded-lg" required />
+                <input type="tel" placeholder="WhatsApp எண் (91XXXXXXXXXX)" value={memberData.whatsappNumber} onChange={(e) => setMemberData({ ...memberData, whatsappNumber: e.target.value })} className="w-full p-2 border rounded-lg" required />
+                <textarea placeholder="முகவரி (Address)" value={memberData.address} onChange={(e) => setMemberData({ ...memberData, address: e.target.value })} className="w-full p-2 border rounded-lg" rows="2" />
+                
+                <div className="flex space-x-2">
+                    <button type="button" onClick={handleLocation} disabled={isGettingLocation} className="flex-1 py-2 bg-indigo-500 text-white rounded-lg hover:bg-indigo-600 flex items-center justify-center disabled:opacity-50">
+                        {isGettingLocation ? 'இருப்பிடம் பெறுதல்...' : 'GPS இருப்பிடத்தைப் பதிவுசெய்'}
+                    </button>
+                    <label className="py-2 px-4 bg-yellow-500 text-white rounded-lg hover:bg-yellow-600 cursor-pointer">
+                        புகைப்படம் எடு
+                        <input type="file" accept="image/*" capture="environment" onChange={handlePhotoCapture} className="hidden" />
+                    </label>
+                </div>
+                {memberData.gpsLocation.lat && <p className="text-xs text-green-600">GPS பதிவுசெய்யப்பட்டது.</p>}
+                {memberData.photo && <p className="text-xs text-green-600">புகைப்படம் பதிவுசெய்யப்பட்டது.</p>}
+
+                <div className="flex space-x-2 pt-3">
+                    <button type="submit" className="flex-1 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700">
+                        உறுப்பினரைச் சேர்
+                    </button>
+                    <button type="button" onClick={onClose} className="flex-1 py-2 bg-gray-300 text-gray-800 rounded-lg hover:bg-gray-400">
+                        ரத்துசெய்
+                    </button>
+                </div>
+            </form>
+        </div>
+    );
+};
+
+
+export default App;
